@@ -28,7 +28,7 @@ jobs:
           if ev == "schedule" and pat:
               req = urllib.request.Request(
                   "https://api.github.com/repos/Grostar/grostar-cloud-daemon/actions/workflows/daemon_24_7.yml/runs?per_page=10",
-                  headers={"Authorization": f"token {pat}", "Accept": "application/vnd.github.v3+json"}
+                  headers={"Authorization": f"Bearer {pat}", "Accept": "application/vnd.github+json"}
               )
               runs = json.loads(urllib.request.urlopen(req, timeout=15).read().decode()).get("workflow_runs", [])
               if any(
@@ -42,25 +42,35 @@ jobs:
           EOF
 
       - name: Descargar orquestador
-        continue-on-error: true
         if: env.SKIP_DAEMON != 'true'
         uses: actions/checkout@v4
 
       - name: Configurar Python 3.12
-        continue-on-error: true
         if: env.SKIP_DAEMON != 'true'
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
 
       - name: Clonar repositorio de Fútbol 7 e instalar dependencias
-        continue-on-error: true
         if: env.SKIP_DAEMON != 'true'
         env:
           GH_PAT: ${{ secrets.GH_PAT }}
         run: |
-          for i in 1 2 3; do rm -rf /tmp/futbol7 && git clone "https://x-access-token:${GH_PAT}@github.com/Grostar/reservas-futbol7-antequera.git" /tmp/futbol7 && break || sleep 3; done
-          mkdir -p /tmp/futbol7
+          set -euo pipefail
+          AUTH_B64="$(printf 'x-access-token:%s' "$GH_PAT" | base64 -w0)"
+          echo "::add-mask::${AUTH_B64}"
+          for i in 1 2 3; do
+            rm -rf /tmp/futbol7
+            GIT_TERMINAL_PROMPT=0 \
+            GIT_CONFIG_COUNT=2 \
+            GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+            GIT_CONFIG_VALUE_0="" \
+            GIT_CONFIG_KEY_1="http.https://github.com/.extraheader" \
+            GIT_CONFIG_VALUE_1="AUTHORIZATION: basic ${AUTH_B64}" \
+            git clone https://github.com/Grostar/reservas-futbol7-antequera.git /tmp/futbol7 && break
+            sleep 3
+          done
+          test -f /tmp/futbol7/asistente_telegram.py
           python -m pip install --upgrade pip -q
           pip install -r /tmp/futbol7/requirements.txt -q
           playwright install --with-deps chromium >/dev/null 2>&1
@@ -70,13 +80,14 @@ jobs:
         if: env.SKIP_DAEMON != 'true'
         env:
           TZ: 'Europe/Madrid'
-          MAX_RUNTIME_SECONDS: '19200'
+          MAX_RUNTIME_SECONDS: '18000'
           CURRENT_RUN_ID: ${{ github.run_id }}
           GH_PAT: ${{ secrets.GH_PAT }}
           FUTBOL_BOT_TOKEN: ${{ secrets.FUTBOL_BOT_TOKEN }}
           FUTBOL_CHAT_ID: ${{ secrets.FUTBOL_CHAT_ID }}
           CRONOS_PASS_GROSTAR: ${{ secrets.CRONOS_PASS_GROSTAR }}
           CRONOS_PASS_MRJAVI: ${{ secrets.CRONOS_PASS_MRJAVI }}
+          CRONOS_PASS_JUANAN: ${{ secrets.CRONOS_PASS_JUANAN }}
         run: |
           python3 - << 'EOF'
           import json, os
@@ -84,16 +95,22 @@ jobs:
           if os.path.exists(p):
               try:
                   cfg = json.load(open(p, encoding="utf-8"))
+                  seen = set()
+                  def _mask(v):
+                      s = str(v or "").strip()
+                      if len(s) >= 4 and s not in seen:
+                          seen.add(s)
+                          print(f"::add-mask::{s}")
                   for r in cfg.get("rutinas", {}).values():
-                      for k in ("email", "password", "titular"):
-                          val = str(r.get(k, "")).strip()
-                          if len(val) >= 4:
-                              print(f"::add-mask::{val}")
+                      for k in ("email", "password", "titular", "cuenta"):
+                          _mask(r.get(k))
+                  for uid, u in cfg.get("usuarios", {}).items():
+                      _mask(uid)
+                      _mask(u.get("nombre"))
+                      _mask(u.get("chat_id"))
                   notif = cfg.get("notificaciones", {})
                   for k in ("telegram_token", "telegram_chat_id"):
-                      val = str(notif.get(k, "")).strip()
-                      if len(val) >= 4:
-                          print(f"::add-mask::{val}")
+                      _mask(notif.get(k))
               except Exception:
                   pass
           EOF
@@ -112,7 +129,7 @@ jobs:
           cur_id = str(os.environ.get("CURRENT_RUN_ID", ""))
           req = urllib.request.Request(
               "https://api.github.com/repos/Grostar/grostar-cloud-daemon/actions/workflows/daemon_24_7.yml/runs?per_page=10",
-              headers={"Authorization": f"token {pat}", "Accept": "application/vnd.github.v3+json"}
+              headers={"Authorization": f"Bearer {pat}", "Accept": "application/vnd.github+json"}
           )
           runs = json.loads(urllib.request.urlopen(req, timeout=15).read().decode()).get("workflow_runs", [])
           other_active = any(
@@ -123,7 +140,7 @@ jobs:
               d_req = urllib.request.Request(
                   "https://api.github.com/repos/Grostar/grostar-cloud-daemon/actions/workflows/daemon_24_7.yml/dispatches",
                   data=json.dumps({"ref": "main"}).encode(),
-                  headers={"Authorization": f"token {pat}", "Accept": "application/vnd.github.v3+json", "Content-Type": "application/json"},
+                  headers={"Authorization": f"Bearer {pat}", "Accept": "application/vnd.github+json", "Content-Type": "application/json"},
                   method="POST"
               )
               urllib.request.urlopen(d_req, timeout=15)

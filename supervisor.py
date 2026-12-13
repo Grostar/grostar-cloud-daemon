@@ -1,3 +1,4 @@
+import base64
 from datetime import datetime
 import json
 import os
@@ -9,7 +10,25 @@ from zoneinfo import ZoneInfo
 
 FUTBOL_DIR = "/tmp/futbol7"
 MADRID_TZ = ZoneInfo("Europe/Madrid")
-MAX_RUNTIME_SECONDS = int(os.environ.get("MAX_RUNTIME_SECONDS", "19200"))  # 5h 20m
+MAX_RUNTIME_SECONDS = int(os.environ.get("MAX_RUNTIME_SECONDS", "18000"))  # 5h 00m (~47m margen < 350m timeout)
+_MASKED_B64 = set()
+
+
+def _build_git_auth_env() -> dict:
+    env = os.environ.copy()
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    pat = (os.environ.get("GH_PAT") or "").strip()
+    if pat:
+        b64 = base64.b64encode(f"x-access-token:{pat}".encode("utf-8")).decode("ascii")
+        if os.environ.get("GITHUB_ACTIONS") == "true" and b64 not in _MASKED_B64:
+            _MASKED_B64.add(b64)
+            print(f"::add-mask::{b64}", flush=True)
+        env["GIT_CONFIG_COUNT"] = "2"
+        env["GIT_CONFIG_KEY_0"] = "http.https://github.com/.extraheader"
+        env["GIT_CONFIG_VALUE_0"] = ""
+        env["GIT_CONFIG_KEY_1"] = "http.https://github.com/.extraheader"
+        env["GIT_CONFIG_VALUE_1"] = f"AUTHORIZATION: basic {b64}"
+    return env
 
 
 def gh_api_call(method: str, path: str, payload: dict = None):
@@ -21,8 +40,8 @@ def gh_api_call(method: str, path: str, payload: dict = None):
         f"https://api.github.com{path}",
         data=data,
         headers={
-            "Authorization": f"token {pat}",
-            "Accept": "application/vnd.github.v3+json",
+            "Authorization": f"Bearer {pat}",
+            "Accept": "application/vnd.github+json",
             "Content-Type": "application/json",
             "User-Agent": "GrostarSupervisor24x7",
         },
@@ -61,6 +80,7 @@ def wait_for_older_daemon_runs_to_finish():
         subprocess.run(
             ["git", "pull", "--rebase", "--autostash", "origin", "main"],
             cwd=FUTBOL_DIR,
+            env=_build_git_auth_env(),
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             timeout=20,
@@ -102,13 +122,22 @@ def ensure_booking_workflow_started_on_time(triggered_dates: set):
     if date_key in triggered_dates:
         return
     if now.hour == 21 and 44 <= now.minute <= 50:
-        st, data = gh_api_call("GET", "/repos/Grostar/grostar-cloud-daemon/actions/workflows/reserva_automatica.yml/runs?per_page=5")
+        st, data = gh_api_call("GET", "/repos/Grostar/grostar-cloud-daemon/actions/workflows/reserva_automatica.yml/runs?per_page=8")
         if st == 200:
             runs = data.get("workflow_runs", [])
-            already_running = any(
-                r.get("status") in ("in_progress", "queued", "waiting", "pending")
-                for r in runs
-            )
+            booking_window_start = now.replace(hour=21, minute=35, second=0, microsecond=0)
+            already_running = False
+            for r in runs:
+                if r.get("status") not in ("in_progress", "queued", "waiting", "pending"):
+                    continue
+                try:
+                    cr = datetime.fromisoformat(str(r.get("run_started_at") or r["created_at"]).replace("Z", "+00:00")).astimezone(MADRID_TZ)
+                    if cr < booking_window_start and r.get("event") != "schedule":
+                        continue
+                except Exception:
+                    pass
+                already_running = True
+                break
             if already_running:
                 triggered_dates.add(date_key)
                 return
@@ -126,12 +155,17 @@ def ensure_booking_workflow_started_on_time(triggered_dates: set):
 
 
 def is_in_critical_window() -> bool:
-    """Impide hacer relevo de ciclo durante ventanas críticas de reserva (21:35-22:05) o avisos (14:55-15:05 / 21:55-22:05)."""
+    """Impide hacer relevo de ciclo durante ventanas críticas de reserva (21:35-22:05), chequeos/avisos previos (11:58-12:05, 17:58-18:03) o recordatorios (14:55-15:05 / 21:55-22:05)."""
     now = datetime.now(MADRID_TZ)
     wd = now.weekday()
     hm = now.hour * 60 + now.minute
-    if wd in (1, 6) and (21 * 60 + 35) <= hm <= (22 * 60 + 5):
-        return True
+    if wd in (1, 6):
+        if (21 * 60 + 35) <= hm <= (22 * 60 + 5):
+            return True
+        if (11 * 60 + 58) <= hm <= (12 * 60 + 5):
+            return True
+        if (17 * 60 + 58) <= hm <= (18 * 60 + 3):
+            return True
     if wd == 4 and (14 * 60 + 55) <= hm <= (15 * 60 + 5):
         return True
     if wd == 5 and (21 * 60 + 55) <= hm <= (22 * 60 + 5):
@@ -143,7 +177,7 @@ def start_futbol_process():
     env = os.environ.copy()
     env["CLOUD_DAEMON_24_7"] = "true"
     env["TZ"] = "Europe/Madrid"
-    env["MAX_RUNTIME_SECONDS"] = str(MAX_RUNTIME_SECONDS + 900)
+    env["MAX_RUNTIME_SECONDS"] = str(MAX_RUNTIME_SECONDS + 2400)
     env["GITHUB_PAT"] = os.environ.get("GH_PAT", "")
     env["TELEGRAM_BOT_TOKEN"] = os.environ.get("FUTBOL_BOT_TOKEN", "")
     env["TELEGRAM_CHAT_ID"] = os.environ.get("FUTBOL_CHAT_ID", "")
@@ -155,10 +189,16 @@ def start_futbol_process():
 
 
 def main():
+    if not os.path.isfile(os.path.join(FUTBOL_DIR, "asistente_telegram.py")):
+        print("❌ Error crítico: /tmp/futbol7/asistente_telegram.py no existe; abortando ciclo para relevo limpio.", flush=True)
+        sys.exit(1)
+
     wait_for_older_daemon_runs_to_finish()
     print("🟢 Iniciando Supervisor Cloud 24/7 (Fútbol 7 Antequera)...", flush=True)
 
     p_futbol = start_futbol_process()
+    child_start_ts = time.time()
+    fast_crashes = 0
     print(f"🟢 Bot Fútbol 7 activo sin colas ni delay (PID={p_futbol.pid})", flush=True)
 
     start_ts = time.time()
@@ -180,7 +220,15 @@ def main():
             time.sleep(12)
 
             if p_futbol.poll() is not None:
+                if (time.time() - child_start_ts) < 20.0:
+                    fast_crashes += 1
+                    if fast_crashes >= 5:
+                        print("❌ Error: asistente_telegram.py falló 5 veces seguidas al iniciar; abortando ciclo para relevo.", flush=True)
+                        sys.exit(1)
+                else:
+                    fast_crashes = 0
                 p_futbol = start_futbol_process()
+                child_start_ts = time.time()
 
             # Garantizar disparo puntual sin delay de la reserva los Martes y Domingos a las 21:44:30
             ensure_booking_workflow_started_on_time(triggered_booking_dates)
